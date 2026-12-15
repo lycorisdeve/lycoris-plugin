@@ -3,13 +3,17 @@ import fs from 'node:fs/promises';
 import vm from 'node:vm';
 import test from 'node:test';
 import lodash from 'lodash';
+import { createRequire } from 'node:module';
 
 async function load(file, imports, globals = {}) {
     const context = vm.createContext({
         URL, logger: { info() {}, warn() {}, error() {} },
         plugin: class { constructor(options) { Object.assign(this, options); } }, ...globals
     });
-    const module = new vm.SourceTextModule(await fs.readFile(new URL(file, import.meta.url), 'utf8'), { context });
+    const url = new URL(file, import.meta.url);
+    const module = new vm.SourceTextModule(await fs.readFile(url, 'utf8'), {
+        context, initializeImportMeta: meta => { meta.url = url.href; }
+    });
     await module.link(name => {
         assert.ok(imports[name], `Unexpected import: ${name}`);
         return new vm.SyntheticModule(Object.keys(imports[name]), function () {
@@ -24,7 +28,7 @@ const items = Array.from({ length: 4 }, (_, i) => ({ title: `游戏${i}`, link: 
 const subscription = { name: 'Steam史低', url: 'https://example.com/rss', group: [123], merge_forward: true };
 
 async function harness({ subs = [subscription], entries = items.slice(0, 2), config = {}, first = false, send } = {}) {
-    const sent = [], records = [], initial = [];
+    const sent = [], records = [], initial = [], rendered = [];
     let elapsed = 0;
     const rss = { subscribe_list: structuredClone(subs), ...config };
     const Bot = {
@@ -46,14 +50,128 @@ async function harness({ subs = [subscription], entries = items.slice(0, 2), con
             findOne: (feedUrl, guid) => records.some(record => record.feedUrl === feedUrl && record.guid === guid),
             create: record => records.push(record), bulkCreate: rows => initial.push(...rows)
         } },
-        '../../components/lib/Render.js': { default: {} },
-        'cheerio': {}
-    }, { Bot });
+        '../../components/lib/Render.js': { default: { render: async (path, data) => {
+            rendered.push({ path, data });
+            return { type: 'image', title: data.title };
+        } } },
+        'node:module': { createRequire }
+    }, { Bot, segment: { image: file => ({ type: 'image', file }) } });
     const service = module.default;
     service.fetchFeed = async () => ({ title: 'Feed', items: entries });
-    service.render = async (sub, feed, item) => ({ type: 'image', title: item.title });
-    return { service, sent, records, initial, rss, Bot };
+    return { service, sent, records, initial, rss, Bot, rendered };
 }
+
+const photo = {
+    ...items[0],
+    content: '<img src="/a.jpg"><img data-src="//cdn.example.com/b.png"><img src="a.jpg"><video poster="/c.jpg"></video>'
+};
+
+test('the default still renders the card and switching to direct images takes effect next run', async () => {
+    const h = await harness({ entries: [{ ...photo, content: '<p>说明</p>' + photo.content }] });
+    assert.equal((await h.service.task(true)).pushed, 1);
+    const { path, data } = h.rendered[0];
+    assert.equal(path, 'html/rss/rss');
+    assert.equal(data.content, '<p>说明</p>');
+    assert.equal(data.images.length, 3);
+    h.rss.direct_image = true;
+    assert.equal((await h.service.task(true)).pushed, 1);
+    assert.equal(h.rendered.length, 1);
+    assert.equal(h.sent[1].message.nodes[0].message.length, 3);
+});
+
+test('direct delivery sends one native gallery per entry, followed by one quoted caption', async () => {
+    const h = await harness({ config: { direct_image: true }, subs: [{ ...subscription, merge_forward: false }], entries: [photo] });
+    h.service.render = async () => assert.fail('direct images must bypass the HTML renderer');
+    assert.equal((await h.service.task()).pushed, 1);
+    assert.equal(h.sent.length, 2);
+    assert.deepEqual(Array.from(h.sent[0].message), [
+        { type: 'image', file: 'https://example.com/a.jpg' },
+        { type: 'image', file: 'https://cdn.example.com/b.png' },
+        { type: 'image', file: 'https://example.com/c.jpg' }
+    ]);
+    assert.equal(h.sent[1].message[0].id, 'ok');
+    assert.match(h.sent[1].message[1], /游戏0/);
+    assert.equal(h.records.length, 1);
+    assert.equal((await h.service.task()).pushed, 0);
+});
+
+test('direct mode handles encoded HTML, image enclosures, proxies and invalid image sources', async () => {
+    const h = await harness({
+        config: { direct_image: true, text_push: false, proxyApi: { enabled: true, url: 'https://proxy.example.com/?src={{url}}' } },
+        entries: [
+            { ...items[0], content: '摘要', 'content:encoded': '<img src="data:,x" data-original="a.jpg"><img src="file:///tmp/a">' },
+            { ...items[1], enclosure: { type: 'image/jpeg', url: '/b.jpg' } },
+            { ...items[2], enclosure: { type: 'audio/mpeg', url: '/audio.mp3' } }
+        ]
+    });
+    assert.equal((await h.service.task(true)).pushed, 2);
+    const nodes = h.sent[0].message.nodes;
+    assert.deepEqual(Array.from(nodes, n => n.message.file), ['b', 'a'].map(name =>
+        'https://proxy.example.com/?src=' + encodeURIComponent(`https://example.com/${name}.jpg`)));
+    assert.equal(h.records.length, 0);
+});
+
+for (const mode of ['ordinary', 'subscription', 'global']) {
+    test(`direct image-only delivery skips missing images without losing adjacent entries (${mode})`, async () => {
+        const h = await harness({
+            subs: [{ ...subscription, direct_image: true, merge_forward: mode === 'subscription' }],
+            config: { text_push: false, merge_forward: mode === 'global' }, entries: [photo, items[1]]
+        });
+        h.service.render = async () => assert.fail('no HTML fallback');
+        assert.equal((await h.service.task()).pushed, 1);
+        assert.equal(h.sent.length, 1);
+        const msg = h.sent[0].message;
+        const images = mode === 'ordinary' ? msg : msg.nodes[0].message;
+        assert.equal(images.length, 3);
+        assert.deepEqual(h.records.map(r => r.title), [photo.title]);
+        assert.equal((await h.service.task()).pushed, 0);
+        assert.equal(h.sent.length, 1);
+    });
+}
+
+test('a global forward can mix direct galleries, missing images and explicit card overrides', async () => {
+    const h = await harness({
+        config: { direct_image: true, merge_forward: true }, entries: [items[1], photo],
+        subs: [subscription, { ...subscription, url: 'https://example.com/cards', direct_image: false }]
+    });
+    assert.equal((await h.service.task()).pushed, 4);
+    const nodes = h.sent[0].message.nodes;
+    assert.equal(nodes.length, 7);
+    assert.equal(nodes[0].message.length, 3);
+    assert.equal(nodes[1].message.title, photo.title);
+    assert.equal(nodes[3].message[0].seq, nodes[0].seq);
+    assert.match(nodes[4].message, /游戏1/);
+    assert.equal(nodes[5].message[0].seq, nodes[1].seq);
+    assert.equal(nodes[6].message[0].seq, nodes[2].seq);
+});
+
+test('missing or rejected direct images use text only when enabled and record only successful sends', async () => {
+    const h = await harness({
+        config: { direct_image: true }, subs: [{ ...subscription, merge_forward: false }],
+        entries: [photo, items[1]], send: (id, msg) => typeof msg === 'string' && msg.includes(photo.title)
+    });
+    assert.equal((await h.service.task()).pushed, 1);
+    assert.equal(h.sent.length, 3);
+    assert.match(h.sent[0].message, /游戏1/);
+    assert.match(h.sent[2].message, /游戏0/);
+    assert.deepEqual(h.records.map(r => r.title), [photo.title]);
+});
+
+test('a rejected direct gallery retries as a text forward without exposing image URLs', async () => {
+    const h = await harness({ config: { direct_image: true }, send: (id, msg) => {
+        if (typeof msg.nodes[0].message !== 'string') throw new Error('https://private.example.com/?key=secret');
+        return true;
+    } });
+    assert.equal(await h.service.broadcastMerged(subscription, {}, [photo]), true);
+    assert.equal(h.sent.length, 2);
+    assert.equal(h.sent[1].message.type, 'forward');
+    assert.equal(h.sent[1].elapsed, 10000);
+    assert.match(h.sent[1].message.nodes[0].message, /游戏0/);
+    assert.doesNotMatch(h.sent[1].message.nodes[0].message, /secret|private|\.jpg|\.png/);
+    h.rss.text_push = false;
+    assert.equal(await h.service.broadcastMerged(subscription, {}, [photo]), false);
+    assert.equal(h.sent.length, 3);
+});
 
 for (const globalMerge of [false, true]) {
     test(`backlog is sent in paced batches and checkpointed (global=${globalMerge})`, async () => {
@@ -310,6 +428,43 @@ test('global switch preserves subscription settings and is master-only', async (
     await h.app.globalMergeSwitch(h.event('#rss 关闭全局合并推送'));
     assert.equal(h.rss.merge_forward, false);
     assert.equal(JSON.stringify(h.rss.subscribe_list), original);
+});
+
+test('master can toggle direct images globally and override or reset one subscription', async () => {
+    const h = await commandHarness();
+    const before = JSON.stringify(h.rss.subscribe_list);
+    const rule = h.app.rule.find(r => r.fnc === 'imageSwitch');
+    assert.equal(rule.permission, 'master');
+    const run = async msg => {
+        assert.match(msg, new RegExp(rule.reg));
+        await h.app.imageSwitch(h.event(msg));
+    };
+    await run('#rss 开启图片直发');
+    assert.equal(h.rss.direct_image, true);
+    await run('#rss 关闭图片直发 1');
+    assert.equal(h.rss.subscribe_list[0].direct_image, false);
+    await h.app.list(h.event('#rss list'));
+    assert.match(h.replies.at(-1), /全局图片直发: 开启/);
+    assert.doesNotMatch(h.replies.at(-1), /https?:\/\//);
+    assert.match(h.replies.at(-1), /图片直发: 关闭/);
+    assert.match(h.replies.at(-1), /图片直发: 开启（跟随全局）/);
+    await run('#rss 关闭图片直发');
+    assert.equal(h.rss.direct_image, false);
+    await run('#rss 开启图片直发 Steam史低');
+    assert.equal(h.rss.subscribe_list[0].direct_image, true);
+    await run(`#rss 重置图片直发 ${subscription.url}`);
+    assert.equal(JSON.stringify(h.rss.subscribe_list), before);
+    await h.app.help(h.event('#rss 帮助'));
+    assert.match(h.replies.at(-1), /图片直发/);
+});
+
+test('invalid direct image selectors never change the global or individual settings', async () => {
+    const h = await commandHarness();
+    h.rss.subscribe_list.push({ name: '其他', url: 'https://example.com/duplicate' });
+    for (const cmd of ['重置图片直发', '开启图片直发 0', '关闭图片直发 未知', '开启图片直发 其他']) {
+        await h.app.imageSwitch(h.event(`#rss ${cmd}`));
+    }
+    assert.equal(h.writes.length, 0);
 });
 
 test('master-only switch supports name, index and URL; list reflects saved state', async () => {

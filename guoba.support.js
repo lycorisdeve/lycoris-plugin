@@ -487,6 +487,12 @@ export function supportGuoba() {
           component: "Switch",
         },
         {
+          field: "rss.direct_image",
+          label: "图片直发",
+          bottomHelpMessage: "直接发送订阅原图，跳过图文卡片渲染。单独设置的订阅优先。",
+          component: "Switch",
+        },
+        {
           field: "rss.rsshub_url",
           label: "RSSHub 节点列表",
           component: "GTags",

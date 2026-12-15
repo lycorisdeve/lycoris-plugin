@@ -7,8 +7,9 @@ import moment from 'moment';
 import _ from 'lodash';
 import { RssHistory } from '../sqlite3/RssDb.js';
 import Render from '../../components/lib/Render.js';
-import * as cheerio from 'cheerio';
+import { createRequire } from 'node:module';
 
+const cheerio = createRequire(import.meta.url)('cheerio');
 const MERGE_BATCH_SIZE = 5;
 const MERGE_INTERVAL_MS = 10000;
 
@@ -113,19 +114,19 @@ class RssService {
                 try {
                     const feed = await parser.parseURL(targetUrl);
                     if (feed) return feed;
-                } catch (error) {
-                    logger.warn(`[RSS] RSSHub 实例失败:${baseUrl} - ${error.message}`);
+                } catch {
+                    logger.warn('[RSS] RSSHub 实例获取失败');
                     continue;
                 }
             }
-            logger.error(`[RSS] 所有 RSSHub 实例均失败:${url}`);
+            logger.error('[RSS] 所有 RSSHub 实例均失败');
             return null;
         } else {
             // 普通 RSS URL
             try {
                 return await parser.parseURL(url);
-            } catch (error) {
-                logger.error(`[RSS] 获取失败 ${url}: ${error.message}`);
+            } catch {
+                logger.error('[RSS] 获取订阅内容失败');
                 return null;
             }
         }
@@ -231,37 +232,20 @@ class RssService {
 
                 if (newItems.length > 0) {
                     logger.info(`[RSS] 正在推送 ${sub.name} 的 ${newItems.length} 条更新`);
-                    if (mergeAll) {
-                        pending.push(...newItems.map(item => ({ sub, feed, item })));
+                    if (mergeAll || sub.merge_forward === true) {
+                        const entries = newItems.map(item => ({ sub, feed, item }));
+                        if (mergeAll) pending.push(...entries);
+                        else pushedCount += await this.pushMergedBatches(entries, force);
                         continue;
                     }
-                    // 在渲染前切批，限制每份合并消息及同时保留的图片数量。
-                    const batches = _.chunk(newItems, sub.merge_forward === true ? MERGE_BATCH_SIZE : 1);
-                    for (const items of batches) {
-                        // 执行推送并获取推送状态
-                        const pushSuccess = sub.merge_forward === true
-                            ? await this.broadcastMerged(sub, feed, items)
-                            : await this.broadcast(sub, feed, items[0]);
-
-                        // 保留原有至少一个目标群成功即记录的语义；失败留待下次重试。
-                        if (pushSuccess) {
-                            pushedCount += items.length;
-                            if (!force) {
-                                for (const item of items) await this.recordItem(sub.url, item);
-                            }
-                        }
+                    for (const item of newItems) {
+                        if (!await this.broadcast(sub, feed, item)) continue;
+                        pushedCount++;
+                        if (!force) await this.recordItem(sub.url, item);
                     }
                 }
             }
-            if (mergeAll) {
-                for (const batch of _.chunk(pending, MERGE_BATCH_SIZE)) {
-                    const successful = await this.broadcastMergedEntries(batch);
-                    pushedCount += successful.size;
-                    if (!force) {
-                        for (const { sub, item } of successful) await this.recordItem(sub.url, item);
-                    }
-                }
-            }
+            if (mergeAll) pushedCount += await this.pushMergedBatches(pending, force);
             return { total: feeds.length, pushed: pushedCount };
         } finally {
             this.taskRunning = false;
@@ -283,7 +267,7 @@ class RssService {
 
         for (const userId of notifyList) {
             await Bot.pickFriend(userId).sendMsg(msg)
-                .catch(e => logger.error(`[RSS] 通知管理员失败:${e}`));
+                .catch(() => logger.error('[RSS] 通知管理员失败'));
         }
     }
 
@@ -295,88 +279,53 @@ class RssService {
      * @returns {Promise<boolean>} 是否至少有一个群组推送成功
      */
     async broadcast(sub, feed, item) {
-        // 渲染图片消息
-        const img = await this.render(sub, feed, item);
         const targetGroups = (Array.isArray(sub.group) && sub.group.length > 0)
             ? sub.group
             : (this.config.default_group || []);
         const groups = _.uniq(targetGroups.map(groupId => `${groupId}`.trim()).filter(Boolean));
         if (!groups.length) return false;
-        let anySuccess = false; // 标记是否有任何群组推送成功
 
+        const textEnabled = this.config.text_push !== false;
+        const { img, text } = await this.prepareMessage(sub, feed, item);
+        if (!img && !textEnabled) return false;
+
+        let anySuccess = false;
         for (const groupId of groups) {
-            let groupSuccess = false;
-
+            let imageSent = false;
             if (img) {
-                // 优先尝试发送图片消息
-                await Bot.sendGroupMsg(groupId, img)
-                    .then(async result => {
-                        if (result === false || result === null) throw new Error('图片发送失败');
-                        groupSuccess = true;
-                        if (this.config.text_push !== false) {
-                            if (!result?.message_id) {
-                                logger.warn('[RSS] 图片已发送，但发送接口未返回消息 ID，跳过引用文字');
-                                return;
-                            }
-                            // 图片已成功，附带文字失败不能触发整条内容的重发。
-                            try {
-                                const reply = await Bot.sendGroupMsg(groupId, [
-                                    { type: 'reply', id: result.message_id, text: '[图片]' },
-                                    `【RSS推送】${sub.name}\n${item.title || ''}\n${item.link || ''}`
-                                ]);
-                                if (reply === false || reply === null) throw new Error('引用文字发送失败');
-                            } catch (error) {
-                                logger.error(`[RSS] 图片已发送，引用文字发送失败:${error.message}`);
-                                await this.notifyOwnerFailure(sub, groupId, error);
-                            }
-                        }
-                    })
-                    .catch(async err => {
-                        logger.error(`[RSS] 图片发送失败:${err.message}`);
+                try {
+                    const result = await Bot.sendGroupMsg(groupId, img);
+                    if (result === false || result === null) throw new Error('图片发送失败');
+                    imageSent = true;
+                    anySuccess = true;
 
-                        // 图片发送失败,尝试降级为文本消息 (检查配置)
-                        if (this.config.text_push !== false) {
-                            const textMsg = `【RSS推送】${sub.name}\n${item.title}\n${item.link}`;
-                            await Bot.sendGroupMsg(groupId, textMsg)
-                                .then(() => {
-                                    logger.info(`[RSS] 图片失败后文本发送成功`);
-                                    groupSuccess = true;
-                                })
-                                .catch(async err2 => {
-                                    logger.error(`[RSS] 文本发送也失败:${err2.message}`);
-                                    await this.notifyOwnerFailure(sub, groupId, err2);
-                                });
-                        } else {
-                            await this.notifyOwnerFailure(sub, groupId, err);
-                        }
-                    });
-            } else {
-                // 渲染失败,直接发送文本消息 (检查配置)
-                if (this.config.text_push !== false) {
-                    const textMsg = `【RSS推送】${sub.name}\n${item.title}\n${item.link}`;
-                    await Bot.sendGroupMsg(groupId, textMsg)
-                        .then(() => {
-                            groupSuccess = true;
-                        })
-                        .catch(async err => {
-                            logger.error(`[RSS] 文本发送失败:${err.message}`);
-                            await this.notifyOwnerFailure(sub, groupId, err);
-                        });
-                } else {
-                    logger.warn(`[RSS] ${sub.name} 渲染失败且文本推送已关闭,跳过推送`);
+                    // 已送达的图片不因后续引用文字失败而重发。
+                    if (textEnabled && result?.message_id) {
+                        const reply = await Bot.sendGroupMsg(groupId, [
+                            { type: 'reply', id: result.message_id, text: '[图片]' }, text
+                        ]);
+                        if (reply === false || reply === null) throw new Error('引用文字发送失败');
+                    } else if (textEnabled) {
+                        logger.warn('[RSS] 图片已发送，但发送接口未返回消息 ID，跳过引用文字');
+                    }
+                } catch {
+                    const reason = imageSent ? '图片已发送，引用文字发送失败' : '图片发送失败';
+                    logger.error(`[RSS] ${reason}`);
+                    if (imageSent || !textEnabled) await this.notifyOwnerFailure(sub, groupId, new Error(reason));
                 }
             }
-
-            // 只要有一个群组成功,就标记为成功
-            if (groupSuccess) {
-                anySuccess = true;
+            if (!imageSent && textEnabled) {
+                try {
+                    const result = await Bot.sendGroupMsg(groupId, text);
+                    if (result === false || result === null) throw new Error('文本发送失败');
+                    anySuccess = true;
+                } catch {
+                    logger.error('[RSS] 文本发送失败');
+                    await this.notifyOwnerFailure(sub, groupId, new Error('文本发送失败'));
+                }
             }
-
-            // 延迟,避免发送过快
             await Data.sleep(1000);
         }
-
-        // 返回推送结果,用于决定是否记录到数据库
         return anySuccess;
     }
 
@@ -386,6 +335,19 @@ class RssService {
         return successful.size > 0;
     }
 
+    /** 两种合并模式都按实际送达的条目计数，避免把跳过的无图条目写入历史。 */
+    async pushMergedBatches(entries, force) {
+        let count = 0;
+        for (const batch of _.chunk(entries, MERGE_BATCH_SIZE)) {
+            const successful = await this.broadcastMergedEntries(batch);
+            count += successful.size;
+            if (!force) {
+                for (const { sub, item } of successful) await this.recordItem(sub.url, item);
+            }
+        }
+        return count;
+    }
+
     /** 按目标群合并本轮条目，返回至少在一个目标群发送成功的条目。 */
     async broadcastMergedEntries(entries) {
         const byGroup = new Map();
@@ -393,10 +355,14 @@ class RssService {
         const successful = new Set();
         const textEnabled = this.config.text_push !== false;
         for (const entry of entries) {
-            const { sub } = entry;
+            const { sub, feed, item } = entry;
             const targets = Array.isArray(sub.group) && sub.group.length
                 ? sub.group : (this.config.default_group || []);
             const groups = _.uniq(targets.map(id => `${id}`.trim()).filter(Boolean));
+            if (!groups.length) continue;
+            const message = await this.prepareMessage(sub, feed, item);
+            if (message.direct && !message.img && !textEnabled) continue;
+            prepared.set(entry, message);
             for (const groupId of groups) {
                 if (!byGroup.has(groupId)) byGroup.set(groupId, []);
                 byGroup.get(groupId).push(entry);
@@ -404,13 +370,6 @@ class RssService {
         }
 
         for (const [groupId, groupEntries] of byGroup) {
-            for (const entry of groupEntries) {
-                if (prepared.has(entry)) continue;
-                const { sub, feed, item } = entry;
-                const text = `【RSS推送】${sub.name}\n${item.title || ''}\n${item.link || ''}`;
-                const img = await this.render(sub, feed, item);
-                prepared.set(entry, { text, img });
-            }
             // 任一条无法发送时保留该群整批内容，不把漏发条目标记为成功。
             if (!textEnabled && groupEntries.some(entry => !prepared.get(entry).img)) {
                 logger.warn(`[RSS] 群 ${groupId} 合并内容渲染失败且文本推送已关闭，保留待重试`);
@@ -478,6 +437,57 @@ class RssService {
         return successful;
     }
 
+    /** 原图和卡片走相同的发送流程，一条更新的所有图片共用一次文字引用。 */
+    async prepareMessage(sub, feed, item) {
+        const text = `【RSS推送】${sub.name}\n${item.title || ''}\n${item.link || ''}`;
+        const direct = (sub.direct_image ?? this.config.direct_image) === true;
+        if (!direct) return { text, direct, img: await this.render(sub, feed, item) };
+
+        try {
+            const content = [item['content:encoded'], item.content, item.summary].filter(Boolean).join('\n');
+            const $ = cheerio.load(content || item.contentSnippet || '');
+            const images = this.extractImages($, item.link || feed.link || sub.url, item.enclosure);
+            const segments = images.map(url => segment.image(url));
+            return { text, direct, img: segments.length > 1 ? segments : segments[0] };
+        } catch {
+            logger.warn('[RSS] 直发图片处理失败');
+            return { text, direct, img: null };
+        }
+    }
+
+    /** 按正文顺序提取图片和视频封面，解析相对路径后去重。 */
+    extractImages($, baseUrl, enclosure) {
+        const images = new Set();
+        const proxy = this.config.proxyApi;
+        const add = value => {
+            if (typeof value !== 'string' || !value.trim() || images.size >= 100) return false;
+            let src = value.trim();
+            if (src.startsWith('//')) src = 'https:' + src;
+            try {
+                const url = /^https?:\/\//i.test(src) ? new URL(src) : new URL(src, baseUrl);
+                if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return false;
+                src = url.href;
+            } catch {
+                return false;
+            }
+            if (proxy?.enabled && proxy.url) {
+                src = proxy.url.includes('{{url}}')
+                    ? proxy.url.replace('{{url}}', encodeURIComponent(src)) : proxy.url + src;
+            }
+            images.add(src);
+            return true;
+        };
+
+        $('img, video').each((i, el) => {
+            if (images.size >= 100) return false;
+            const attrs = el.tagName === 'video' ? ['poster']
+                : ['src', 'data-src', 'data-original', 'data-actualsrc', 'data-lazy-src'];
+            attrs.some(attr => add($(el).attr(attr)));
+        });
+        if (/^image\//i.test(enclosure?.type)) add(enclosure.url);
+        return [...images];
+    }
+
     /**
      * 渲染 RSS 条目为图片
      * @param {Object} sub - 订阅源配置
@@ -487,76 +497,9 @@ class RssService {
      */
     async render(sub, feed, item) {
         try {
-            let rawContent = item.content || item.summary || item.contentSnippet || '';
+            const rawContent = item.content || item.summary || item.contentSnippet || '';
             const $ = cheerio.load(rawContent);
-
-            // 1. 提取图片 URL
-            let images = [];
-            const seenImages = new Set();
-
-            // 支持解析相对路径的基础 URL
-            let baseUrl = item.link || sub.url || '';
-
-            $('img, video').each((i, el) => {
-                let imgUrl = '';
-                const $el = $(el);
-
-                if (el.tagName === 'img') {
-                    // 按优先级尝试不同的属性
-                    imgUrl = $el.attr('src') ||
-                        $el.attr('data-src') ||
-                        $el.attr('data-original') ||
-                        $el.attr('data-actualsrc') ||
-                        $el.attr('data-lazy-src');
-                } else if (el.tagName === 'video') {
-                    imgUrl = $el.attr('poster');
-                }
-
-                if (imgUrl && imgUrl.trim()) {
-                    imgUrl = imgUrl.trim();
-
-                    // 处理协议相对路径 //example.com/1.jpg
-                    if (imgUrl.startsWith('//')) {
-                        imgUrl = 'https:' + imgUrl;
-                    }
-                    // 处理相对路径 /img/1.jpg
-                    else if (imgUrl.startsWith('/') && baseUrl) {
-                        try {
-                            const urlObj = new URL(baseUrl);
-                            imgUrl = urlObj.origin + imgUrl;
-                        } catch (e) {
-                            // URL 解析失败,保留原样
-                        }
-                    }
-                    // 处理不包含协议的路径 img/1.jpg
-                    else if (!imgUrl.startsWith('http') && baseUrl) {
-                        try {
-                            const urlObj = new URL(baseUrl);
-                            const path = urlObj.pathname.split('/').slice(0, -1).join('/') + '/';
-                            imgUrl = urlObj.origin + path + imgUrl;
-                        } catch (e) {
-                            // URL 解析失败,保留原样
-                        }
-                    }
-
-                    // 如果启用了代理且该 URL 需要代理
-                    if (this.config.proxyApi && this.config.proxyApi.enabled && this.config.proxyApi.url) {
-                        if (!imgUrl.includes('base64,')) {
-                            const proxyUrlTemplate = this.config.proxyApi.url;
-                            if (proxyUrlTemplate.includes('{{url}}')) {
-                                imgUrl = proxyUrlTemplate.replace('{{url}}', encodeURIComponent(imgUrl));
-                            } else {
-                                imgUrl = proxyUrlTemplate + imgUrl;
-                            }
-                        }
-                    }
-
-                    if (images.length < 100 && !seenImages.has(imgUrl)) {
-                        seenImages.add(imgUrl);
-                        images.push(imgUrl);
-                    }
-                }
-            });
+            const images = this.extractImages($, item.link || sub.url);
 
             // 2. 删除所有图片和视频标签,因为我们已经提取并准备单独显示
             $('img, video').remove();
@@ -595,8 +538,8 @@ class RssService {
                     waitUntil: 'networkidle2'
                 }
             });
-        } catch (error) {
-            logger.error(`[RSS] 渲染错误:${error.message}`);
+        } catch {
+            logger.error('[RSS] 图文卡片渲染失败');
             return null;
         }
     }

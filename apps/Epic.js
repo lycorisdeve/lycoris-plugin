@@ -7,13 +7,21 @@ import epicGamesMsg from "../model/services/EpicService.js";
  * @author: lycoris
  * @date: undefined
  */
-const config = Config.getConfig("config");
+// 封面发送失败时保留领取信息，单个目标失败不影响其他群和私聊。
+async function sendGame(send, msg) {
+  const text = msg.at(-1).trim();
+  for (const content of msg.length > 1 ? [msg, text] : [text]) {
+    try {
+      const result = await send(content);
+      if (result !== false && result !== null) return true;
+    } catch {
+      // 适配器异常可能包含请求地址，统一使用简短提示。
+    }
+  }
+  logger.error("[Epic] 限免游戏消息发送失败");
+  return false;
+}
 
-const CRON_EXPRESSION = `${config.epicGames.schedule.second} ${config.epicGames.schedule.minute} ${config.epicGames.schedule.hour} * * ${config.epicGames.schedule.dayOfWeek}`;
-// 获取group_ids和private_ids
-const groupIds = config.epicGames.group_ids;
-const privateIds = config.epicGames.private_ids;
-const isPush = config.epicGames.isPush;
 export class EpicGamesPlugin extends plugin {
   constructor() {
     super({
@@ -39,60 +47,42 @@ export class EpicGamesPlugin extends plugin {
         }
       ],
     });
+    const { schedule } = Config.getConfig("config").epicGames;
     this.task = {
-      /** 任务名 */
       name: "epic定时推送",
-      /** 任务方法名 */
       fnc: () => this.epicGamesCorn(),
-      /** 任务cron表达式 */
-      cron: CRON_EXPRESSION,
+      cron: `${schedule.second} ${schedule.minute} ${schedule.hour} * ${schedule.month || "*"} ${schedule.dayOfWeek}`,
     };
   }
-  async epicGamesCorn() {
-    if (!isPush) {
+
+  async epicGamesCorn(e) {
+    const { isPush, group_ids, private_ids } = Config.getConfig("config").epicGames;
+    if (!isPush) return false;
+
+    const targets = [];
+    if (Array.isArray(group_ids)) {
+      for (const id of group_ids) targets.push(msg => Bot.sendGroupMsg(id, msg));
+    }
+    if (Array.isArray(private_ids)) {
+      for (const id of private_ids) targets.push(msg => Bot.sendPrivateMsg(id, msg));
+    }
+    if (!targets.length) return false;
+
+    const msgs = await epicGamesMsg();
+    if (!Array.isArray(msgs)) {
+      if (e?.reply) await e.reply(msgs);
       return false;
     }
-    // 检查groupIds和privateIds是否至少有一个有值且为数组类型
-    if (
-      (Array.isArray(groupIds) && groupIds.length > 0) ||
-      (Array.isArray(privateIds) && privateIds.length > 0)
-    ) {
-      // 获取Epic Games消息
-      let msgs = await epicGamesMsg();
-      if (msgs.length > 0) {
-        if (Array.isArray(groupIds)) {
-          for (const id of groupIds) {
-            for (const msg of msgs) {
-              Bot.sendGroupMsg(id, msg).catch((err) => {
-                logger.error(err);
-              });
-            }
-          }
-        }
-        if (Array.isArray(privateIds)) {
-          for (const id of privateIds) {
-            for (const msg of msgs) {
-              Bot.sendPrivateMsg(id, msg).catch((err) => {
-                logger.error(err);
-              });
-            }
-          }
-        }
-      } else {
-        logger.error("groupIds 和 privateIds 都不是数组或者没有值。");
-        return false;
-      }
+    for (const send of targets) {
+      for (const msg of msgs) await sendGame(send, msg);
     }
   }
+
   async getEpicGamesInfo(e) {
-    e.reply("正在为你检索epic免费游戏~~~");
-    let msgs = await epicGamesMsg();
-    if (msgs.length > 0) {
-      for (const msg of msgs) {
-        e.reply(msg);
-      }
-    } else {
-      e.reply(msgs);
+    const msgs = await epicGamesMsg();
+    if (!Array.isArray(msgs)) return e.reply(msgs);
+    for (const msg of msgs) {
+      await sendGame(content => e.reply(content), msg);
     }
   }
 }

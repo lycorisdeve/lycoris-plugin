@@ -123,6 +123,12 @@ test('RSS switch commands preserve comments through the real Config.modify write
     const event = msg => ({ msg, reply: async () => true });
     await app.globalMergeSwitch(event('#rss 开启全局合并推送'));
     await app.mergeSwitch(event('#rss 开启合并推送 Steam史低'));
+    await app.imageSwitch(event('#rss 开启图片直发'));
+    await app.imageSwitch(event('#rss 关闭图片直发 1'));
+    assert.equal(h.data().rss.direct_image, true);
+    assert.equal(h.data().rss.subscribe_list[0].direct_image, false);
+    await app.imageSwitch(event('#rss 重置图片直发 1'));
+    assert.equal(h.data().rss.subscribe_list[0].direct_image, undefined);
     assert.equal(h.data().rss.merge_forward, true);
     assert.equal(h.data().rss.subscribe_list[0].merge_forward, true);
     assert.match(h.content, /总合并开关/);

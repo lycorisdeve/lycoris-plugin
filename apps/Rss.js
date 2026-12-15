@@ -52,6 +52,11 @@ export class Rss extends plugin {
                     permission: 'master'
                 },
                 {
+                    reg: '^#rss\\s*(开启|关闭|重置)图片直发(?:\\s+.*)?$',
+                    fnc: 'imageSwitch',
+                    permission: 'master'
+                },
+                {
                     reg: '^#rss\\s*(开启|关闭)全局合并推送$',
                     fnc: 'globalMergeSwitch',
                     permission: 'master'
@@ -182,9 +187,15 @@ export class Rss extends plugin {
             return;
         }
 
-        let msg = [`全局合并推送: ${config.rss.merge_forward === true ? '开启（优先于订阅开关）' : '关闭'}`, '当前RSS订阅列表:'];
+        const direct = config.rss.direct_image === true;
+        let msg = [
+            `全局合并推送: ${config.rss.merge_forward === true ? '开启（优先于订阅开关）' : '关闭'}`,
+            `全局图片直发: ${direct ? '开启' : '关闭'}`,
+            '当前RSS订阅列表:'
+        ];
         list.forEach((item, index) => {
-            msg.push(`${index + 1}. ${item.name}\n${item.url}\n合并推送: ${item.merge_forward === true ? '开启' : '关闭'}`);
+            const mode = (item.direct_image ?? direct) === true ? '开启' : '关闭';
+            msg.push(`${index + 1}. ${item.name}\n合并推送: ${item.merge_forward === true ? '开启' : '关闭'}\n图片直发: ${mode}${item.direct_image == null ? '（跟随全局）' : ''}`);
         });
 
         await e.reply(msg.join('\n'));
@@ -261,6 +272,26 @@ export class Rss extends plugin {
         await e.reply(`RSS全局合并推送已${enabled ? '开启：同一次检查的所有订阅按目标群合并，单条也合并。' : '关闭：恢复各订阅自己的推送设置。'}\n下次检查生效，无需重启。`);
     }
 
+    async imageSwitch(e) {
+        const match = e.msg.trim().match(/^#rss\s*(开启|关闭|重置)图片直发(?:\s+(.+))?$/);
+        if (!match) return;
+        const target = match[2]?.trim();
+        const enabled = match[1] === '开启';
+        if (!target) {
+            if (match[1] === '重置') {
+                await e.reply('请指定要恢复跟随全局的订阅，例如 #rss 重置图片直发 1');
+                return;
+            }
+            const rssConfig = Config.getConfig('config').rss || {};
+            Config.modify('config', 'rss', { ...rssConfig, direct_image: enabled });
+            await e.reply(`RSS全局图片直发已${enabled ? '开启，直接发送原图' : '关闭，恢复图文卡片'}。单独设置的订阅不受影响，下次检查生效。`);
+            return;
+        }
+        const reset = match[1] === '重置';
+        const selected = await this.setSubscriptionSwitch(e, target, 'direct_image', reset ? undefined : enabled);
+        if (selected) await e.reply(`${selected.name} 图片直发已${reset ? '恢复跟随全局' : match[1]}，下次检查生效。`);
+    }
+
     async mergeSwitch(e) {
         const match = e.msg.match(/^#rss\s*(开启|关闭)合并推送(?:\s+(.+))?$/);
         const target = match?.[2]?.trim();
@@ -268,6 +299,12 @@ export class Rss extends plugin {
             await e.reply('请指定订阅序号、名称或 URL，例如：#rss 开启合并推送 Steam史低');
             return;
         }
+        const enabled = match[1] === '开启';
+        const selected = await this.setSubscriptionSwitch(e, target, 'merge_forward', enabled);
+        if (selected) await e.reply(`${selected.name} 合并推送已${enabled ? '开启（单条内容也合并发送）' : '关闭'}，下次推送生效。`);
+    }
+
+    async setSubscriptionSwitch(e, target, key, enabled) {
         const rssConfig = Config.getConfig('config').rss || {};
         const list = rssConfig.subscribe_list || [];
         const matches = /^\d+$/.test(target)
@@ -277,13 +314,14 @@ export class Rss extends plugin {
             await e.reply(matches.length ? '订阅名称重复，请使用序号或 URL 指定。' : '未找到指定RSS订阅，请先使用 #rss list 查看列表。');
             return;
         }
-        const enabled = match[1] === '开启';
         const selected = matches[0];
+        const updated = { ...selected, [key]: enabled };
+        if (enabled === undefined) delete updated[key];
         Config.modify('config', 'rss', {
             ...rssConfig,
-            subscribe_list: list.map(item => item === selected ? { ...item, merge_forward: enabled } : item)
+            subscribe_list: list.map(item => item === selected ? updated : item)
         });
-        await e.reply(`${selected.name} 合并推送已${enabled ? '开启（单条内容也合并发送）' : '关闭'}，下次推送生效。`);
+        return selected;
     }
 
     async help(e) {
@@ -300,6 +338,8 @@ export class Rss extends plugin {
             '#rss push : 手动触发更新检查',
             '#rss 强制推送 : 强制触发最近内容推送',
             '#rss 开启/关闭 : 开启或关闭RSS推送',
+            '#rss 开启/关闭图片直发 [序号/名称/URL]  直接发送原图或恢复卡片，省略订阅时设置全局默认值',
+            '#rss 重置图片直发 <序号/名称/URL>  让该订阅重新跟随全局',
             '#rss 开启/关闭文本推送 : 控制图片后的引用文字及图片失败后的文本回退',
             '#rss 帮助 : 查看此说明'
         ];
