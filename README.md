@@ -101,8 +101,6 @@ Warframe 查询以深蓝金色任务简报图片发送，内容较多时自动�
 
 新安装默认直连。已有 `bt.proxy`、`bt.proxyApi` 配置仍可使用；代理 API 返回错误或非 RSS 时，会回退原站请求。若启用 HTTP 代理，原站请求仍通过该代理，否则直连。不会改写本地配置。结果最多展示 10 条，并区分磁力链接与 `.torrent` 地址；网络失败不会再提示成“没有搜索到”。
 
-回归测试（无需启动 Yunzai）：`node --experimental-vm-modules --test tests/*.test.js`。
-
 ## 免责声明
 
 1. 功能仅限内部交流与小范围使用,请勿将 Yunzai-Bot 及 Earth-K-Plugin 用于以盈利为目的的场景
